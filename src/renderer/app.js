@@ -515,6 +515,7 @@ function thResultCard(r, best) {
 
 // ===== Niche Finder — live NexLev-style outlier scanner (user's own YouTube key) =====
 let nfScan = null;
+let nfTickerTimer = null;
 const nfFilters = { maxSubs: 50000, minViews: 5000, region: 'US', lang: 'en', duration: 'long', days: 30, query: '', categoryName: 'All categories', all: true };
 // Built-in faceless-YouTube niche categories (name → search query)
 const NF_CATEGORIES = [
@@ -534,6 +535,15 @@ function nfSaveCustom(list) { try { localStorage.setItem('nfCustomCats', JSON.st
 function nfAgo(iso) {
   try { const h = (Date.now() - new Date(iso).getTime()) / 3600000; if (h < 1) return Math.max(1, Math.round(h * 60)) + ' min ago'; if (h < 48) return Math.round(h) + ' h ago'; return Math.round(h / 24) + ' d ago'; } catch { return '—'; }
 }
+// channel age ("3 weeks old" / "1 month old") from days-since-creation
+function fmtChAge(d) {
+  d = Number(d) || 0;
+  if (!d) return 'brand-new channel';
+  if (d < 14) return d + (d === 1 ? ' day old' : ' days old');
+  if (d < 60) { const w = Math.round(d / 7); return w + (w === 1 ? ' week old' : ' weeks old'); }
+  if (d < 365) { const m = Math.max(1, Math.round(d / 30)); return m + (m === 1 ? ' month old' : ' months old'); }
+  const y = d / 365; return (y < 1.6 ? '1 year old' : Math.round(y) + ' years old');
+}
 
 function renderNicheFinder(box) {
   // category list = your own niches first, then the built-in library
@@ -548,6 +558,7 @@ function renderNicheFinder(box) {
     `<option value="__custom__">＋ Add my own niche…</option>`;
   const regVal = nfFilters.region + '|' + nfFilters.lang;
   box.innerHTML =
+    `<div class="nf-ticker" id="nfTicker" hidden></div>` +
     `<div class="nf-daily" id="nfDaily"></div>` +
     `<div class="nf-search"><input id="nfChannel" class="search" placeholder="Search by channel — paste a link or @handle" style="flex:1" /><button class="btn lime" id="nfFindSimilar">🔍 Find similar</button></div>` +
     `<div class="nf-scanline" id="nfScanLine"></div>` +
@@ -591,7 +602,56 @@ function renderNicheFinder(box) {
   if (nfScan) { renderNfScanLine(); renderNfResults(); }
   else { window.api.nicheLastScan().then(s => { if (s && !nfScan) { nfScan = s; renderNfScanLine(); renderNfResults(); } }); }
   renderNfDaily(false);
+  renderNfTicker();
   updateQuota();
+}
+
+// ---- Cycling "fresh finds" ticker: auto-surfaced small channels from the user's niches, popping up one by one ----
+function nfLandOnNiche(name, query) {
+  nfFilters.all = false; nfFilters.categoryName = name; nfFilters.query = query || name;
+  const sel = $('nfCat');
+  if (sel) { const want = (query || name) + '||' + name; for (const o of sel.options) { if (o.value === want) { sel.value = o.value; break; } } const w = $('nfCustomWrap'); if (w) w.hidden = true; }
+  doNicheScan(false);
+  const r = $('nfResults'); if (r) r.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+async function renderNfTicker() {
+  const box = $('nfTicker'); if (!box) return;
+  if (nfTickerTimer) { clearInterval(nfTickerTimer); nfTickerTimer = null; }
+  let res; try { res = await window.api.nicheDaily(false); } catch { box.hidden = true; return; }
+  if (!res || !res.ok || !(res.groups || []).length) { box.hidden = true; return; }
+  const items = [];
+  (res.groups || []).forEach(g => (g.items || []).forEach(it => { if (it && it.title) items.push({ ...it, niche: g.niche, query: g.query }); }));
+  if (!items.length) { box.hidden = true; return; }
+  items.sort((a, b) => (b.outlier || 0) - (a.outlier || 0));
+  const N = Math.min(items.length, 10);
+  box.hidden = false;
+  box.innerHTML =
+    `<div class="nft-head">✨ Fresh finds in your niches <span class="mini">— tap any to open that niche</span></div>` +
+    `<div class="nft-stage" id="nftStage"></div>` +
+    `<div class="nft-dots" id="nftDots">${Array.from({ length: N }, (_, i) => `<span data-i="${i}"${i === 0 ? ' class="on"' : ''}></span>`).join('')}</div>`;
+  const stage = $('nftStage'), dots = $('nftDots');
+  let idx = 0;
+  function show(i) {
+    if (!stage.isConnected) { if (nfTickerTimer) { clearInterval(nfTickerTimer); nfTickerTimer = null; } return; }
+    idx = ((i % N) + N) % N; const c = items[idx];
+    const card = document.createElement('div'); card.className = 'nft-card';
+    card.innerHTML =
+      `${c.thumb ? `<img class="nft-thumb" src="${esc(c.thumb)}" />` : '<div class="nft-thumb"></div>'}` +
+      `<div class="nft-info">` +
+        `<div class="nft-name">${esc(c.title)}</div>` +
+        `<div class="nft-sub"><span class="nft-tag">🏷 ${esc(c.niche)}</span><span class="nft-age">🌱 ${esc(fmtChAge(c.daysSinceStart))}</span></div>` +
+        `<div class="nft-meta">${fmtNum(c.subs)} subs · ${fmtNum(c.views)} views${c.outlier ? ` · <b>${c.outlier}× usual</b>` : ''}</div>` +
+      `</div>` +
+      `<div class="nft-go">Open niche ›</div>`;
+    card.addEventListener('click', () => nfLandOnNiche(c.niche, c.query));
+    stage.innerHTML = ''; stage.appendChild(card);
+    dots.querySelectorAll('span').forEach(s => s.classList.toggle('on', Number(s.dataset.i) === idx));
+  }
+  function restart() { if (nfTickerTimer) clearInterval(nfTickerTimer); nfTickerTimer = setInterval(() => show(idx + 1), 3500); }
+  dots.querySelectorAll('span').forEach(s => s.addEventListener('click', () => { show(Number(s.dataset.i)); restart(); }));
+  box.addEventListener('mouseenter', () => { if (nfTickerTimer) { clearInterval(nfTickerTimer); nfTickerTimer = null; } });
+  box.addEventListener('mouseleave', () => restart());
+  show(0); restart();
 }
 
 // ---- Daily picks: fresh/viral small-channel breakouts in the user's own niches (auto, once per day) ----
